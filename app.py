@@ -4,10 +4,6 @@ import ctypes
 import json
 import os
 import queue
-import shutil
-import subprocess
-import sys
-import tempfile
 import threading
 import time
 from datetime import datetime
@@ -25,14 +21,11 @@ if os.name == "nt":
         except Exception:
             pass
 
-import mss
-from PIL import Image
 from pynput import keyboard, mouse
 from pynput.keyboard import Key, KeyCode
 from pynput.mouse import Button
 
-APP_NAME = "螢幕操作錄製器"
-FPS = 10
+APP_NAME = "按鍵精靈"
 MOVE_SAMPLE_SECONDS = 0.03
 
 
@@ -67,36 +60,20 @@ class Recorder:
         self.events: list[dict[str, Any]] = []
         self.is_recording = False
         self.is_playing = False
-        self.monitor_index = 1
         self.repeat_count = 1
         self.repeat_delay = 1.0
         self.speed = 1.0
         self.macro_path: str | None = None
-        self.video_path: str | None = None
         self.started_at = 0.0
-        self.screen: dict[str, int] = {}
-        self.monitor_list: list[dict[str, int]] = []
         self._last_move_at = 0.0
         self._last_move: tuple[int, int] | None = None
         self._stop_playback = threading.Event()
-        self._video_stop = threading.Event()
-        self._video_thread: threading.Thread | None = None
         self._playback_thread: threading.Thread | None = None
         self._keyboard_listener: keyboard.Listener | None = None
         self._mouse_listener: mouse.Listener | None = None
-        self._frames_dir: Path | None = None
-        self._video_error: str | None = None
         self._lock = threading.RLock()
         self.hotkeys: queue.SimpleQueue[str] = queue.SimpleQueue()
-        self._read_monitors()
         self._start_listeners()
-
-    def _read_monitors(self) -> None:
-        with mss.MSS() as capture:
-            self.monitor_list = [
-                {name: int(monitor[name]) for name in ("left", "top", "width", "height")}
-                for monitor in capture.monitors[1:]
-            ]
 
     def _start_listeners(self) -> None:
         self._mouse_listener = mouse.Listener(
@@ -164,22 +141,14 @@ class Recorder:
             return
         self._append({"type": "key", "action": "release", "key": key_payload(key)})
 
-    def begin_recording(self, record_video: bool, monitor_index: int) -> None:
+    def begin_recording(self) -> None:
         if self.is_recording or self.is_playing:
             return
-        self._read_monitors()
-        if not self.monitor_list:
-            self.messages.put(("error", "找不到可錄製的螢幕。"))
-            return
-        self.monitor_index = min(max(1, monitor_index), len(self.monitor_list))
-        self.screen = self.monitor_list[self.monitor_index - 1]
         self.events = []
         self._last_move_at = 0.0
         self._last_move = None
         self.started_at = time.perf_counter()
         self.is_recording = True
-        if record_video:
-            self._start_video()
         self.messages.put(("recording_started", None))
         self.messages.put(("status", "錄製中 · F8 停止"))
 
@@ -187,103 +156,19 @@ class Recorder:
         if not self.is_recording:
             return
         self.is_recording = False
-        self._stop_video()
         self.messages.put(("changed", None))
         self.messages.put(("recording_stopped", None))
-        suffix = f"；影片輸出失敗：{self._video_error}" if self._video_error else ""
-        self.messages.put(("status", f"錄製完成，共 {len(self.events)} 個操作{suffix}"))
-
-    def _start_video(self) -> None:
-        self._video_stop.clear()
-        self._video_error = None
-        self.video_path = None
-        self._frames_dir = Path(tempfile.mkdtemp(prefix="screen_macro_"))
-        self._video_thread = threading.Thread(target=self._capture_video, daemon=True)
-        self._video_thread.start()
-
-    def _capture_video(self) -> None:
-        frames_dir = self._frames_dir
-        try:
-            monitor = self.screen
-            area = {
-                "left": monitor["left"], "top": monitor["top"],
-                "width": monitor["width"], "height": monitor["height"],
-            }
-            with mss.MSS() as capture:
-                frame_index = 0
-                next_frame = time.perf_counter()
-                interval = 1 / FPS
-                while not self._video_stop.is_set():
-                    frame = capture.grab(area)
-                    image = Image.frombytes("RGB", frame.size, frame.rgb)
-                    image.save(frames_dir / f"frame_{frame_index:06d}.jpg", "JPEG", quality=82)
-                    frame_index += 1
-                    next_frame += interval
-                    self._video_stop.wait(max(0, next_frame - time.perf_counter()))
-            if frame_index:
-                ffmpeg = shutil.which("ffmpeg")
-                if not ffmpeg:
-                    raise RuntimeError("找不到 ffmpeg；已保留操作記錄，但無法輸出影片。")
-                fd, output_name = tempfile.mkstemp(prefix="screen_macro_", suffix=".mp4")
-                os.close(fd)
-                target = Path(output_name)
-                target.unlink(missing_ok=True)
-                command = [
-                    ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-                    "-framerate", str(FPS), "-i", str(frames_dir / "frame_%06d.jpg"),
-                    "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-                    "-c:v", "mpeg4", "-q:v", "5", "-pix_fmt", "yuv420p",
-                    "-movflags", "+faststart", str(target),
-                ]
-                result = subprocess.run(command, capture_output=True, text=True, timeout=180)
-                if result.returncode != 0:
-                    raise RuntimeError(result.stderr.strip() or "ffmpeg 影片編碼失敗")
-                self.video_path = str(target)
-        except Exception as exc:
-            self._video_error = str(exc)
-        finally:
-            if frames_dir:
-                for image_path in frames_dir.glob("frame_*.jpg"):
-                    try:
-                        image_path.unlink()
-                    except OSError:
-                        pass
-            if self._video_error:
-                self.messages.put(("status", f"螢幕影片未完成：{self._video_error}"))
-
-    def _stop_video(self) -> None:
-        self._video_stop.set()
-        thread = self._video_thread
-        if thread and thread.is_alive():
-            thread.join(timeout=190)
-        self._video_thread = None
-        if self._frames_dir:
-            for path in self._frames_dir.glob("*"):
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
-            try:
-                self._frames_dir.rmdir()
-            except OSError:
-                pass
-            self._frames_dir = None
+        self.messages.put(("status", f"錄製完成，共 {len(self.events)} 個操作"))
 
     def save(self, path: str) -> None:
         target = Path(path).with_suffix(".json")
-        video_target = target.with_suffix(".mp4")
         document = {
             "format": "screen-macro", "version": 1,
             "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "duration_seconds": round(self.events[-1]["t"], 3) if self.events else 0,
-            "screen": self.screen, "monitor_index": self.monitor_index,
-            "video": video_target.name if self.video_path else None,
             "events": self.events,
         }
         target.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
-        if self.video_path and Path(self.video_path).exists():
-            os.replace(self.video_path, video_target)
-            self.video_path = str(video_target)
         self.macro_path = str(target)
         self.messages.put(("status", f"已儲存：{target.name}"))
 
@@ -295,12 +180,7 @@ class Recorder:
         if any(not isinstance(item, dict) or "type" not in item or "t" not in item for item in events):
             raise ValueError("操作清單格式不完整")
         self.events = events
-        self.screen = document.get("screen", {})
-        self.monitor_index = int(document.get("monitor_index", 1))
         self.macro_path = path
-        video_name = document.get("video")
-        candidate = Path(path).parent / video_name if video_name else None
-        self.video_path = str(candidate) if candidate and candidate.exists() else None
         self.messages.put(("changed", None))
         self.messages.put(("status", f"已載入：{Path(path).name}（{len(events)} 個操作）"))
 
@@ -404,7 +284,7 @@ class MacroApp:
         main.pack(fill="both", expand=True)
         ttk.Label(
             main,
-            text="錄下螢幕操作，需要時再按一次回放。錄製期間輸入的按鍵與文字也會保存。",
+            text="錄下鍵盤與滑鼠操作，需要時再按一次回放。錄製期間輸入的按鍵與文字也會保存。",
             wraplength=850,
         ).pack(anchor="w", pady=(0, 10))
 
@@ -419,17 +299,6 @@ class MacroApp:
 
         settings = ttk.LabelFrame(main, text="設定", padding=8)
         settings.pack(fill="x", pady=(0, 10))
-        ttk.Label(settings, text="錄製螢幕").grid(row=0, column=0, sticky="w", padx=5, pady=4)
-        monitors = [f"螢幕 {i} · {m['width']} × {m['height']}" for i, m in enumerate(self.recorder.monitor_list, 1)]
-        self.monitor_combo = ttk.Combobox(settings, state="readonly", values=monitors, width=30)
-        if monitors:
-            self.monitor_combo.current(0)
-        else:
-            self.monitor_combo["values"] = ["找不到螢幕"]
-            self.monitor_combo.current(0)
-        self.monitor_combo.grid(row=0, column=1, sticky="w", padx=5, pady=4)
-        self.video_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(settings, text=f"同步錄製螢幕影片（{FPS} FPS）", variable=self.video_var).grid(row=0, column=2, sticky="w", padx=10, pady=4)
         ttk.Label(settings, text="回放次數").grid(row=1, column=0, sticky="w", padx=5, pady=4)
         self.repeat_var = tk.IntVar(value=1)
         ttk.Spinbox(settings, from_=1, to=999, textvariable=self.repeat_var, width=8).grid(row=1, column=1, sticky="w", padx=5, pady=4)
@@ -519,8 +388,7 @@ class MacroApp:
             self.root.after(1000, self._countdown_tick)
             return
         self.record_button.state(["!disabled"])
-        selected_monitor = max(1, self.monitor_combo.current() + 1)
-        self.recorder.begin_recording(self.video_var.get(), selected_monitor)
+        self.recorder.begin_recording()
 
     def _play_clicked(self) -> None:
         if self.recorder.is_recording or self.recorder.is_playing:
