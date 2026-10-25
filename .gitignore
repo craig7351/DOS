@@ -5,3 +5,6 @@ recording_*.mp4
 我的操作.json
 我的操作.mp4
 output/
+build/
+dist/
+*.spec
