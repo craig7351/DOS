@@ -28,3 +28,9 @@ py -3 -m venv .venv
 錄製期間會記下鍵盤按鍵，包括你輸入的文字。請勿在錄製時輸入密碼、私人訊息或其他不想保存的資料。檔案只寫到你選擇的位置，不會上傳。
 
 回放會對目前前景程式送出真實滑鼠與鍵盤輸入。錄製時盡量保持相同螢幕排列、縮放比例與目標視窗位置；Windows 不允許一般權限程式對更高權限的視窗注入輸入。
+
+## 下載與發佈
+
+到 [Releases](https://github.com/craig7351/DOS/releases) 下載 `KeyMacro-vX.Y.Z.exe`，雙擊即可執行，不需安裝 Python。
+
+自行打包：雙擊 `build.bat`，產出在 `dist\按鍵精靈.exe`。推送 `v*` 標籤（例如 `git tag v1.0.1 && git push origin v1.0.1`）會由 GitHub Actions 自動打包並建立 Release。
