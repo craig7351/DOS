@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import copy
 import json
 import os
 import queue
@@ -204,12 +205,14 @@ class Recorder:
         k = keyboard.Controller()
         held_keys: set[Key | KeyCode] = set()
         held_buttons: set[Button] = set()
+        with self._lock:
+            events = copy.deepcopy(self.events)
         try:
             for cycle in range(max(1, self.repeat_count)):
                 if cycle and self._stop_playback.wait(max(0, self.repeat_delay)):
                     break
                 previous = 0.0
-                for event in self.events:
+                for event in events:
                     if self._stop_playback.is_set():
                         break
                     current = float(event.get("t", previous))
@@ -275,6 +278,7 @@ class MacroApp:
         self.messages: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.recorder = Recorder(self.messages)
         self._countdown = 0
+        self._event_clipboard: list[dict[str, Any]] = []
         self._setup_ui()
         self._poll_messages()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -314,13 +318,21 @@ class MacroApp:
         ttk.Button(file_row, text="儲存錄製…", command=self._save_clicked).pack(side="left", padx=(0, 5))
         ttk.Button(file_row, text="載入錄製…", command=self._load_clicked).pack(side="left", padx=5)
         ttk.Button(file_row, text="刪除選取操作", command=self._delete_selected).pack(side="left", padx=5)
+        ttk.Button(file_row, text="新增事件", command=self._add_event).pack(side="left", padx=5)
+        ttk.Button(file_row, text="編輯選取操作", command=self._edit_selected).pack(side="left", padx=5)
+        ttk.Button(file_row, text="複製", command=self._copy_selected).pack(side="left", padx=5)
+        ttk.Button(file_row, text="貼上", command=self._paste_events).pack(side="left", padx=5)
         ttk.Label(file_row, text="所選操作延遲（秒）").pack(side="left", padx=(18, 4))
         self.event_delay_var = tk.DoubleVar(value=0.0)
         ttk.Spinbox(file_row, from_=0.0, to=3600.0, increment=0.1, textvariable=self.event_delay_var, width=9).pack(side="left", padx=3)
         ttk.Button(file_row, text="套用", command=self._apply_delay).pack(side="left", padx=3)
 
         columns = ("time", "type", "details", "position")
-        self.table = ttk.Treeview(main, columns=columns, show="headings", selectmode="browse")
+        self.table = ttk.Treeview(main, columns=columns, show="headings", selectmode="extended")
+        self.table.bind("<Double-1>", lambda _event: self._edit_selected())
+        self.table.bind("<Control-c>", lambda _event: self._copy_selected())
+        self.table.bind("<Control-v>", lambda _event: self._paste_events())
+        self.table.bind("<Delete>", lambda _event: self._delete_selected())
         for col, title, width in (
             ("time", "時間", 100), ("type", "操作", 145),
             ("details", "內容", 260), ("position", "位置", 140),
@@ -428,21 +440,118 @@ class MacroApp:
                 messagebox.showerror(APP_NAME, f"載入失敗：{exc}", parent=self.root)
 
     def _selected_row(self) -> int | None:
-        selected = self.table.selection()
-        if not selected:
+        rows = self._selected_rows()
+        if not rows:
             return None
-        try:
-            return int(selected[0])
-        except ValueError:
-            return None
+        return rows[0]
+
+    def _selected_rows(self) -> list[int]:
+        rows = []
+        for item in self.table.selection():
+            try:
+                rows.append(int(item))
+            except ValueError:
+                continue
+        return sorted(row for row in rows if 0 <= row < len(self.recorder.events))
+
+    def _copy_selected(self) -> str:
+        if self.recorder.is_recording or self.recorder.is_playing:
+            return "break"
+        rows = self._selected_rows()
+        if rows:
+            self._event_clipboard = [copy.deepcopy(self.recorder.events[row]) for row in rows]
+            self.status.set(f"已複製 {len(rows)} 個操作")
+        return "break"
+
+    def _paste_events(self) -> str:
+        if self.recorder.is_recording or self.recorder.is_playing or not self._event_clipboard:
+            return "break"
+        pasted = copy.deepcopy(self._event_clipboard)
+        selected = self._selected_rows()
+        insert_at = (max(selected) + 1) if selected else len(self.recorder.events)
+        anchor = float(self.recorder.events[insert_at - 1].get("t", 0)) if insert_at else 0.0
+        first_time = float(pasted[0].get("t", 0))
+        for event in pasted:
+            event["t"] = round(anchor + 0.001 + float(event.get("t", 0)) - first_time, 4)
+        self.recorder.events[insert_at:insert_at] = pasted
+        self.refresh_table()
+        self.table.selection_set(*(str(row) for row in range(insert_at, insert_at + len(pasted))))
+        self.status.set(f"已貼上 {len(pasted)} 個操作")
+        return "break"
+
+    def _add_event(self) -> str:
+        if self.recorder.is_recording or self.recorder.is_playing:
+            return "break"
+        rows = self._selected_rows()
+        insert_at = (max(rows) + 1) if rows else len(self.recorder.events)
+        previous_time = float(self.recorder.events[insert_at - 1].get("t", 0)) if insert_at else 0.0
+        event = {"type": "mouse_move", "t": round(previous_time + 0.1, 4), "x": 0, "y": 0}
+        self._show_event_editor(insert_at, event, is_new=True)
+        return "break"
+
+    def _edit_selected(self) -> str:
+        if self.recorder.is_recording or self.recorder.is_playing:
+            return "break"
+        rows = self._selected_rows()
+        if len(rows) != 1:
+            return "break"
+        self._show_event_editor(rows[0], copy.deepcopy(self.recorder.events[rows[0]]), is_new=False)
+        return "break"
+
+    def _show_event_editor(self, row: int, initial_event: dict[str, Any], is_new: bool) -> None:
+        editor = tk.Toplevel(self.root)
+        editor.title("新增事件" if is_new else "編輯操作")
+        editor.transient(self.root)
+        editor.grab_set()
+        editor.geometry("520x390")
+        ttk.Label(editor, text="可直接修改 JSON；儲存前會檢查時間與操作格式。").pack(anchor="w", padx=12, pady=(12, 4))
+        text = tk.Text(editor, wrap="none", undo=True)
+        text.pack(fill="both", expand=True, padx=12, pady=6)
+        text.insert("1.0", json.dumps(initial_event, ensure_ascii=False, indent=2))
+
+        buttons = ttk.Frame(editor)
+        buttons.pack(fill="x", padx=12, pady=(0, 12))
+
+        def save_edit() -> None:
+            try:
+                event = json.loads(text.get("1.0", "end-1c"))
+                if not isinstance(event, dict) or event.get("type") not in {
+                    "mouse_move", "mouse_button", "mouse_scroll", "key"
+                }:
+                    raise ValueError("操作類型不正確")
+                event["t"] = float(event["t"])
+                if event["t"] < 0:
+                    raise ValueError("時間不可小於 0")
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                messagebox.showwarning(APP_NAME, f"操作格式錯誤：{exc}", parent=editor)
+                return
+            if is_new:
+                self.recorder.events.insert(row, event)
+            else:
+                self.recorder.events[row] = event
+            self.refresh_table()
+            self.table.selection_set(str(row))
+            self.status.set("事件已新增" if is_new else "操作已更新")
+            editor.destroy()
+
+        ttk.Button(buttons, text="儲存", command=save_edit).pack(side="right", padx=(6, 0))
+        ttk.Button(buttons, text="取消", command=editor.destroy).pack(side="right")
+        text.focus_set()
+        editor.bind("<Control-Return>", lambda _event: save_edit())
+        editor.bind("<Escape>", lambda _event: editor.destroy())
 
     def _delete_selected(self) -> None:
-        row = self._selected_row()
-        if row is not None and 0 <= row < len(self.recorder.events):
-            del self.recorder.events[row]
+        if self.recorder.is_recording or self.recorder.is_playing:
+            return
+        rows = self._selected_rows()
+        if rows:
+            for row in reversed(rows):
+                del self.recorder.events[row]
             self.refresh_table()
 
     def _apply_delay(self) -> None:
+        if self.recorder.is_recording or self.recorder.is_playing:
+            return
         row = self._selected_row()
         if row is None or not 0 <= row < len(self.recorder.events):
             return
