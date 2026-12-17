@@ -68,6 +68,7 @@ class Recorder:
         self.started_at = 0.0
         self._last_move_at = 0.0
         self._last_move: tuple[int, int] | None = None
+        self._last_cursor_report_at = 0.0
         self._stop_playback = threading.Event()
         self._playback_thread: threading.Thread | None = None
         self._keyboard_listener: keyboard.Listener | None = None
@@ -107,9 +108,12 @@ class Recorder:
             self.events.append(event)
 
     def _on_move(self, x: int, y: int) -> None:
+        now = time.perf_counter()
+        if now - self._last_cursor_report_at >= 0.05:
+            self._last_cursor_report_at = now
+            self.messages.put(("cursor_position", (int(x), int(y))))
         if not self.is_recording or self.is_playing:
             return
-        now = time.perf_counter()
         if now - self._last_move_at < MOVE_SAMPLE_SECONDS:
             return
         point = (int(x), int(y))
@@ -345,6 +349,8 @@ class MacroApp:
         scroll.pack(side="right", fill="y")
         self.status = tk.StringVar(value="就緒 · F8 錄製 · F9 回放 · F10 停止")
         ttk.Label(self.root, textvariable=self.status, anchor="w", padding=(12, 6)).pack(fill="x")
+        self.cursor_position = tk.StringVar(value="滑鼠座標：—")
+        ttk.Label(self.root, textvariable=self.cursor_position, anchor="w", padding=(12, 0, 12, 6)).pack(fill="x")
 
     def _poll_messages(self) -> None:
         while True:
@@ -354,6 +360,9 @@ class MacroApp:
                 break
             if name == "status":
                 self.status.set(value)
+            elif name == "cursor_position":
+                x, y = value
+                self.cursor_position.set(f"滑鼠座標：X={x}, Y={y}")
             elif name == "error":
                 messagebox.showwarning(APP_NAME, value, parent=self.root)
             elif name == "changed":
